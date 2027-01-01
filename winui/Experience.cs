@@ -48,11 +48,13 @@ public sealed partial class MainWindow
         private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
         private readonly DispatcherTimer polling = new() { Interval = TimeSpan.FromMilliseconds(170) };
         private readonly List<Action<Snapshot>> bindings = [];
-        private readonly TextBlock target = Heading("Choose one application window");
-        private readonly TextBlock targetInfo = Hint("No window selected. Nothing is captured on launch.");
-        private readonly TextBlock monitor = Hint("Choose a window and start capture for a live preview.");
-        private readonly TextBlock meter = Hint("0 / 256 MiB  ·  Compressed history stays in memory.");
-        private readonly TextBlock telemetry = Hint("Silent Motion JPEG  ·  SDR  ·  Windows Graphics Capture");
+        private readonly TextBlock target = Heading("Choose an application window");
+        private readonly TextBlock targetInfo = Hint("Capture stays off until you confirm.");
+        private readonly TextBlock monitor = Hint("Waiting for the first picture…");
+        private readonly TextBlock historyValue = RustyUi.Cell("", numeric: true);
+        private readonly TextBlock memoryValue = RustyUi.Cell("", numeric: true);
+        private readonly TextBlock shortcutInfo = Hint("");
+        private readonly TextBlock telemetry = Hint("");
         private readonly TextBlock takeInfo = Hint("");
         private readonly Image liveImage = new();
         private readonly ProgressBar capacity = new() { Maximum = 1 };
@@ -63,13 +65,19 @@ public sealed partial class MainWindow
         private readonly Slider quality = new() { Header = "JPEG quality · 80", Minimum = 55, Maximum = 95, StepFrequency = 1, Value = 80 };
         private readonly CheckBox cursor = new() { Content = "Include cursor", IsChecked = true };
         private readonly TextBlock folderText = Hint("Loading save folder…");
-        private readonly TextBox search = new() { PlaceholderText = "Filter by title or app", MaxLength = 200 };
-        private readonly ListView choices = new() { Height = 244, DisplayMemberPath = nameof(Target.Display) };
+        private readonly TextBox search = new() { PlaceholderText = "Filter by title, app or PID  ·  Ctrl+F", MaxLength = 200 };
+        private readonly ListView choices = new();
+        private readonly Grid pickerResults = new() { Visibility = Visibility.Collapsed };
+        private readonly Border noWindows = RustyUi.Empty("\uE721", "No matching windows",
+            "Restore the window if it’s minimized, clear the filter and refresh.");
         private readonly TextBlock pickerHint = Hint("");
-        private readonly ListView saved = new() { Height = 308, DisplayMemberPath = nameof(Receipt.Display) };
-        private readonly TextBlock receiptInfo = Hint("Saves appear here only during this session.");
+        private readonly ListView saved = new();
+        private readonly Grid savedResults = new() { Visibility = Visibility.Collapsed };
+        private readonly Border noClips = RustyUi.Empty("\uE8B7", "No clips saved this session",
+            "Save a clip while capturing or export a range in Clip editor. Open AVI or drop a Replay file to review an earlier save.");
+        private readonly TextBlock receiptInfo = Hint("");
         private readonly TextBlock receiptPath = Hint("");
-        private readonly Grid buffer = new() { ColumnSpacing = 14 };
+        private readonly Grid buffer = new();
         private readonly StackPanel picker = new() { Visibility = Visibility.Collapsed };
         private readonly ContentControl options = new() { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         private Target[] candidates = [];
@@ -85,11 +93,12 @@ public sealed partial class MainWindow
         {
             var label = Caption(text);
             label.TextWrapping = TextWrapping.Wrap;
+            label.TextTrimming = TextTrimming.None;
             return label;
         }
 
         private static ComboBox Choice(string title, params string[] labels) =>
-            new() { Header = title, ItemsSource = labels, SelectedIndex = 0 };
+            new() { Header = title, ItemsSource = labels, SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
 
         private static StackPanel Stack(params UIElement[] children)
         {
@@ -98,26 +107,47 @@ public sealed partial class MainWindow
             return group;
         }
 
-        private static StackPanel Bar(params UIElement[] children)
+        private static Grid WithCommands(FrameworkElement content, FrameworkElement commands)
         {
-            var row = Stack(children);
-            row.Orientation = Orientation.Horizontal;
-            row.Spacing = 8;
+            var row = RustyUi.Cells((content, 1), (commands, 1));
+            row.ColumnDefinitions[1].Width = GridLength.Auto;
             return row;
         }
 
-        private static Border Screen(Image picture, TextBlock message, int height, string description)
+        private static StackPanel Table<T>(ListView list, string label, Func<T?, Grid> columns, Func<T, string> description)
+            where T : class
+        {
+            AutomationProperties.SetName(list, label);
+            list.ItemContainerStyle = StyleFor("ResultItem");
+            list.SelectionMode = ListViewSelectionMode.Single;
+            list.MaxHeight = 388;
+            list.ContainerContentChanging += (_, args) =>
+            {
+                if (args.InRecycleQueue || args.Item is not T item) return;
+                args.ItemContainer.Content = columns(item);
+                AutomationProperties.SetName(args.ItemContainer, description(item));
+                args.Handled = true;
+            };
+            var header = RustyUi.Inset(columns(null));
+            header.Padding = new Thickness(12, 6, 14, 6);
+            var table = Stack(header, list);
+            table.Spacing = 2;
+            return table;
+        }
+
+        private static Border Screen(Image picture, TextBlock message, string description)
         {
             AutomationProperties.SetName(picture, description);
-            var screen = new Grid { Height = height };
-            screen.Children.Add(picture);
+            picture.Stretch = Stretch.Uniform;
             message.HorizontalAlignment = HorizontalAlignment.Center;
             message.VerticalAlignment = VerticalAlignment.Center;
             message.TextAlignment = TextAlignment.Center;
             message.Margin = new(24);
-            message.Foreground = new SolidColorBrush(Microsoft.UI.Colors.White);
-            screen.Children.Add(message);
-            return new Border { Child = screen, CornerRadius = new(8), Background = new SolidColorBrush(Microsoft.UI.Colors.Black) };
+            var screen = RustyUi.Inset(new Grid { Children = { picture, message } });
+            screen.Padding = new Thickness(0);
+            screen.Height = 240;
+            screen.SizeChanged += (_, e) => screen.Height = Math.Clamp(e.NewSize.Width * 9 / 16, 186, 564);
+            return screen;
         }
 
         private static async Task<BitmapImage> PictureAsync(string base64)
@@ -153,14 +183,13 @@ public sealed partial class MainWindow
 
         private FrameworkElement Toolbar()
         {
-            var timer = Caption("");
-            timer.VerticalAlignment = VerticalAlignment.Center;
+            var timer = Visible(RustyUi.Cell("", numeric: true), s => s.Recording || s.Saving != null);
             bindings.Add(s =>
             {
                 string rec = s.Recording ? $"● REC {TimeSpan.FromSeconds(s.Live?.Elapsed ?? 0):hh\\:mm\\:ss}" : "";
-                timer.Text = s.Saving is double fraction ? $"{rec}  Saving {fraction:P0}" : rec;
+                timer.Text = s.Saving is double fraction ? $"{rec}  Saving {fraction:P0}".Trim() : rec;
             });
-            return Bar(timer,
+            return RustyUi.Toolbar(timer,
                 Visible(Command("Cancel save", () => SendAsync(new { op = "cancel" })), s => s.Saving != null),
                 Visible(Command("Stop", StopAsync), s => s.Recording),
                 Visible(Command("Save clip", QuickAsync, true), s => s.Recording && s.Saving == null && s.Live?.Seconds > 0),
@@ -224,29 +253,49 @@ public sealed partial class MainWindow
             target.MaxLines = 2;
             AutomationProperties.SetName(capacity, "History memory used");
             AutomationProperties.SetName(fullness, "Rolling history duration filled");
-            var select = Visible(Command("Choose window", LoadWindowsAsync), s => !s.Recording);
-            var forget = Visible(Command("Forget", () => SendAsync(new { op = "forget" })), s => !s.Recording && s.Selected != null);
-            var start = Visible(Command("Start capture", StartAsync, true), s => s.Selected != null && !s.Recording && !s.Take);
-            var stopped = Visible(Card(Stack(Heading("Stopped take"), takeInfo,
-                Bar(Command("Review", ReviewAsync, true), Command("Discard buffer", DiscardAsync)))), s => s.Take);
-            var source = Card(Stack(target, targetInfo, Bar(select, forget), start,
-                Visible(Command("Stop and discard…", DiscardAsync), s => s.Recording && s.Saving == null),
-                Hint("Only this window is recorded, including content you open inside it. No desktop, microphone or audio. Stop before handling private information.")));
-            var screen = Screen(liveImage, monitor, 240, "Live selected-window preview");
-            screen.Tapped += async (_, _) =>
+            var source = Card(Stack(target, targetInfo,
+                RustyUi.Toolbar(
+                    Visible(Command("Choose window", LoadWindowsAsync, true), s => !s.Recording && s.Selected == null),
+                    Visible(Command("Start capture", StartAsync, true), s => !s.Recording && !s.Take && s.Selected != null),
+                    Visible(Command("Change window", LoadWindowsAsync), s => !s.Recording && s.Selected != null),
+                    Visible(Command("Forget", () => SendAsync(new { op = "forget" })), s => !s.Recording && s.Selected != null),
+                    Visible(Command("Stop and discard…", DiscardAsync), s => s.Recording && s.Saving == null)),
+                Hint("Only this window is recorded, including anything you open inside it. No desktop, microphone or audio. Stop before handling private information.")));
+            var stopped = Visible(Card(Stack(Heading("Stopped take"), takeInfo, RustyUi.Toolbar(
+                Command("Review", ReviewAsync, true), Visible(Command("Discard buffer", DiscardAsync), s => s.Saving == null)))), s => s.Take);
+            var screen = Screen(liveImage, monitor, "Live selected-window preview");
+            var preview = Visible(Card(Stack(screen, telemetry)), s => s.Recording);
+            var history = Visible(Card(Stack(Heading("Rolling history"),
+                RustyUi.Cells((Caption("Duration"), 1), (historyValue, 1.6)), fullness,
+                RustyUi.Cells((Caption("Memory"), 1), (memoryValue, 1.6)), capacity,
+                Visible(Hint("The memory limit shortened this take. Try a smaller size, lower JPEG quality or a slower frame rate."),
+                    s => s.Live?.Short == true),
+                shortcutInfo, Hint("Esc stops capture and keeps the take in memory."))), s => s.Recording);
+            var guide = Visible(RustyUi.Empty("\uE7C8", "Rolling history",
+                "Replay holds up to 256 MiB of silent Motion JPEG in memory. Use Save clip to write a copy while recording, or Esc to stop and trim the take."), s => !s.Recording);
+            bindings.Add(s => ToolTipService.SetToolTip(guide, s.Take ? "Review the stopped take" : "Choose a window"));
+            guide.Tapped += async (_, _) =>
             {
                 if (state?.Recording != false) return;
                 await owner.GuardAsync(() => RunAsync(state.Take ? ReviewAsync : LoadWindowsAsync));
             };
-            var preview = Card(Stack(screen, telemetry, fullness, meter, capacity,
-                Hint("Ctrl+Alt+S saves a silent copy while rolling. Esc stops and keeps the take in memory.")));
-            var left = Stack(source, stopped, preview);
+
             rate.SelectedIndex = size.SelectedIndex = 1;
             quality.ValueChanged += (_, _) => quality.Header = $"JPEG quality · {quality.Value:0}";
+            cursor.VerticalAlignment = VerticalAlignment.Bottom;
+            cursor.MinWidth = 0;
+            options.Content = Card(Stack(Heading("Capture settings"),
+                RustyUi.Pair(duration, rate, 244), RustyUi.Pair(size, cursor, 260), quality,
+                Command("Remember settings", async () =>
+                {
+                    await SaveSettingsAsync();
+                    owner.Notify("Settings saved. The selected window is never stored.", InfoBarSeverity.Success);
+                }), Hint("Settings are also saved on start and when closing. The selected window is never stored.")));
             folderText.IsTextSelectionEnabled = true;
-            options.Content = Stack(Heading("Capture settings"), Bar(duration, rate), size, quality, cursor,
-                Heading("Quick saves"), folderText,
-                Bar(Command("Save folder", async () =>
+            var folderCommands = new ContentControl
+            {
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Content = RustyUi.Toolbar(Command("Save folder", async () =>
                 {
                     if (await owner.OpenFolderAsync() is string path)
                     {
@@ -259,26 +308,49 @@ public sealed partial class MainWindow
                     folder = null;
                     folderText.Text = defaultFolder;
                     return Task.CompletedTask;
-                })), Hint("New AVI files only. A synced folder can share your video."),
-                Command("Remember settings", async () =>
-                {
-                    await SaveSettingsAsync();
-                    owner.Notify("Settings saved. The selected window is never stored.", InfoBarSeverity.Success);
-                }), Hint("Capture settings are remembered on start and when closing. The window is never saved."));
-            var right = Card(options);
-            buffer.ColumnDefinitions.Add(new ColumnDefinition());
-            buffer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(296) });
-            Grid.SetColumn(right, 1);
-            buffer.Children.Add(left);
-            buffer.Children.Add(right);
-            AutomationProperties.SetName(search, "Filter windows by title or application");
-            AutomationProperties.SetName(choices, "Restored application windows");
+                }))
+            };
+            bindings.Add(s => folderCommands.IsEnabled = !s.Recording);
+            var destination = Card(Stack(Heading("Quick saves"), RustyUi.Inset(folderText), folderCommands,
+                Hint("New AVI files only. A synced folder can share your video.")));
+            buffer.Children.Add(RustyUi.Pair(Stack(source, stopped, preview, destination), Stack(history, guide, options), 712, 1.48));
+            BuildPicker();
+            var body = new ScrollViewer { Content = new Grid { Children = { picker, buffer } } };
+            body.SizeChanged += (_, e) => choices.MaxHeight = Math.Clamp(e.NewSize.Height - 238, 136, 760);
+            picker.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => body.ChangeView(null, 0, null, true));
+            return body;
+        }
+
+        private static Grid WindowColumns(Target? row)
+        {
+            bool header = row == null;
+            var name = RustyUi.Cell(row?.Title ?? "Window title", muted: header);
+            name.TextWrapping = TextWrapping.Wrap;
+            name.MaxLines = 2;
+            return RustyUi.Cells((RustyUi.Cell(row?.App ?? "Application", muted: header), 1.15),
+                (name, 2.5), (RustyUi.Cell(row?.Pid.ToString() ?? "PID", true, header), .55));
+        }
+
+        private void BuildPicker()
+        {
+            AutomationProperties.SetName(search, "Filter windows by title, application or process ID");
+            pickerHint.MaxLines = 2;
+            pickerHint.TextTrimming = TextTrimming.CharacterEllipsis;
+            var use = new ContentControl { IsEnabled = false, Content = Command("Use selected window", () => EndPickerAsync(true), true) };
+            pickerResults.Children.Add(Table<Target>(choices, "Restored application windows", WindowColumns, row => row.Display));
             search.TextChanged += (_, _) => Filter();
             choices.SelectionChanged += (_, _) =>
             {
-                if (choices.SelectedItem is Target choice) pickerHint.Text = choice.Display;
+                use.IsEnabled = choices.SelectedItem != null;
+                pickerHint.Text = choices.SelectedItem is Target choice ? choice.Display : $"{choices.Items.Count} available  ·  Select one window.";
             };
             choices.DoubleTapped += async (_, _) => await owner.GuardAsync(() => RunAsync(() => EndPickerAsync(true)));
+            choices.KeyDown += async (_, args) =>
+            {
+                if (args.Key != VirtualKey.Enter || choices.SelectedItem == null) return;
+                args.Handled = true;
+                await owner.GuardAsync(() => RunAsync(() => EndPickerAsync(true)));
+            };
             search.KeyDown += async (_, args) =>
             {
                 if (args.Key != VirtualKey.Enter || choices.Items.Count != 1) return;
@@ -286,11 +358,12 @@ public sealed partial class MainWindow
                 choices.SelectedIndex = 0;
                 await owner.GuardAsync(() => RunAsync(() => EndPickerAsync(true)));
             };
+            picker.Spacing = 10;
             picker.Children.Add(Card(Stack(Heading("Choose a window"),
-                Hint("Choosing a window does not start capture. Restore minimized windows and refresh if needed."),
-                search, choices, pickerHint, Bar(Command("Use selected window", () => EndPickerAsync(true), true),
-                    Command("Refresh", LoadWindowsAsync), Command("Cancel", () => EndPickerAsync(false))))));
-            return new ScrollViewer { Content = Stack(picker, buffer) };
+                Hint("Selecting a window does not start capture. Restore minimized windows and refresh if needed."),
+                WithCommands(search, RustyUi.Toolbar(Command("Refresh", LoadWindowsAsync), Command("Cancel", () => EndPickerAsync(false)))),
+                WithCommands(pickerHint, use), pickerResults)));
+            picker.Children.Add(noWindows);
         }
 
         private async Task LoadWindowsAsync()
@@ -299,6 +372,7 @@ public sealed partial class MainWindow
             picker.Visibility = Visibility.Visible;
             candidates = [];
             choices.ItemsSource = candidates;
+            noWindows.Visibility = pickerResults.Visibility = Visibility.Collapsed;
             pickerHint.Text = "Finding visible windows…";
             try
             {
@@ -319,7 +393,9 @@ public sealed partial class MainWindow
             string filter = search.Text.Trim();
             var rows = candidates.Where(c => c.Display.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
             choices.ItemsSource = rows;
-            pickerHint.Text = rows.Length == 0 ? "No matches. Restore the window, clear the filter and refresh." : $"{rows.Length} available  ·  Select one window.";
+            noWindows.Visibility = ShowIf(rows.Length == 0);
+            pickerResults.Visibility = ShowIf(rows.Length != 0);
+            pickerHint.Text = rows.Length == 0 ? "0 available" : $"{rows.Length} available  ·  Select one window.";
         }
 
         private async Task EndPickerAsync(bool select)
@@ -448,13 +524,14 @@ public sealed partial class MainWindow
             state = reply;
             foreach (var bind in bindings) bind(reply);
             options.IsEnabled = !reply.Recording;
-            target.Text = reply.Selected?.Title ?? "Choose one application window";
+            target.Text = reply.Selected?.Title ?? "Choose an application window";
+            if (reply.Selected != previous?.Selected) ToolTipService.SetToolTip(target, reply.Selected?.Title);
             targetInfo.Text = reply.Selected is Target selected
                 ? $"{selected.App}   ·   PID {selected.Pid}   ·   {(reply.Recording ? "Recording" : "Not recording")}"
-                : "No window selected. Choosing a target does not start capture.";
+                : "Capture stays off until you confirm. Window selection is not saved.";
             takeInfo.Text = $"{reply.TakeSeconds:0.00} s · " + (reply.Unsaved ? "Only in memory. Export the full take to keep it before discarding." : "Full take saved. Discard the in-memory copy to capture again.") +
                 (reply.MarkedTake ? "\nYour stopped take’s trim marks are retained." : "");
-            owner.Title = reply.Recording ? "● Recording  ·  Rusty Replay Preview" : "Rusty Replay Preview";
+            owner.Title = reply.Recording ? "● Recording  ·  Rusty Replay" : "Rusty Replay";
             if (reply.Recording || reply.Saving != null) polling.Start(); else polling.Stop();
             RenderMonitor(reply);
             SyncEditor(reply);
@@ -482,38 +559,65 @@ public sealed partial class MainWindow
                 serial = 0;
                 liveImage.Source = null;
                 monitor.Visibility = Visibility.Visible;
-                monitor.Text = reply.Recording ? "Starting Windows Graphics Capture…" :
-                    reply.Take ? "Stopped  ·  Review the retained take in Clip editor." : "Start capture to preview the chosen window here.";
+                monitor.Text = "Starting Windows Graphics Capture…";
                 capacity.Value = 0;
                 fullness.Value = 0;
-                meter.Text = "256 MiB rolling history limit  ·  Video only";
-                telemetry.Text = "Silent Motion JPEG  ·  SDR  ·  Windows Graphics Capture";
+                historyValue.Text = memoryValue.Text = "Waiting…";
+                shortcutInfo.Text = "Preparing the buffer…";
+                telemetry.Text = "Silent Motion JPEG  ·  SDR";
                 return;
             }
             if (live.Serial == 0) monitor.Text = "Waiting for the first picture…";
             var seconds = duration.SelectedIndex == 1 ? 60 : 30;
             fullness.Value = Math.Min(1, live.Seconds / seconds);
             capacity.Value = (double)live.Bytes / live.Limit;
-            meter.Text = $"{live.Seconds:0.0} / {seconds} s buffered   ·   {live.Bytes / 1048576d:0.0} / 256 MiB" +
-                (live.Short ? "   ·   Memory limit shortened the take. Reduce size, JPEG quality or frame rate." : "");
-            telemetry.Text = $"{live.Size[0]} × {live.Size[1]}   ·   {live.Fps:0.0} new fps" +
-                (live.Idle > 3 ? $"   ·   No new picture for {live.Idle} s" : "") +
-                (live.Shortcut ? "\nCtrl+Alt+S saves while you work." : "\nGlobal shortcut unavailable. Use Save clip or Ctrl+S.");
+            historyValue.Text = $"{live.Seconds:0.0} / {seconds} s";
+            memoryValue.Text = $"{live.Bytes / 1048576d:0.0} / {live.Limit / 1048576d:0} MiB";
+            shortcutInfo.Text = live.Shortcut ? "Ctrl+Alt+S saves while you work." : "Global shortcut unavailable. Use Save clip or Ctrl+S.";
+            telemetry.Text = $"{live.Size[0]} × {live.Size[1]}   ·   {live.Fps:0.0} new fps   ·   Silent Motion JPEG  ·  SDR" +
+                (live.Idle > 3 ? $"\nNo new picture for {live.Idle} s." : "");
+        }
+
+        private static Grid ClipColumns(Receipt? row)
+        {
+            bool header = row == null;
+            return RustyUi.Cells(
+                (RustyUi.Cell(row == null ? "Clip" : Path.GetFileName(row.Path), muted: header), 2.6),
+                (RustyUi.Cell(row?.Seconds.ToString("N2") ?? "Time (s)", true, header), .9),
+                (RustyUi.Cell(row?.Frames.ToString("N0") ?? "Frames", true, header), .9),
+                (RustyUi.Cell(row == null ? "Size (MiB)" : $"{row.Bytes / 1048576d:N2}", true, header), 1));
         }
 
         private FrameworkElement BuildSaved()
         {
-            AutomationProperties.SetName(saved, "Clips saved this session");
+            var clips = Table<Receipt>(saved, "Clips saved this session", ClipColumns, row => row.Display);
+            var actions = RustyUi.Toolbar(Visible(Command("Review clip", OpenSelectedAsync, true), s => !s.Recording),
+                Command("Show in Explorer", ShowSelectedAsync));
             receiptPath.IsTextSelectionEnabled = true;
-            saved.SelectionChanged += (_, _) => receiptPath.Text = (saved.SelectedItem as Receipt)?.Path ?? "Select a clip.";
-            saved.DoubleTapped += async (_, _) => await owner.GuardAsync(() => RunAsync(OpenSelectedAsync));
-            return new ScrollViewer
+            saved.SelectionChanged += (_, _) =>
             {
-                Content = Card(Stack(Heading("This session"), receiptInfo, saved, receiptPath,
-                    Bar(Command("Review clip", OpenSelectedAsync, true), Command("Show in Explorer", ShowSelectedAsync),
-                        Command("Quick-save folder", ShowFolderAsync)),
-                    Hint("No folder scan. Open AVI or drop one indexed Replay video to review an earlier save.")))
+                receiptPath.Text = (saved.SelectedItem as Receipt)?.Path ?? "Select a clip.";
+                actions.Visibility = ShowIf(saved.SelectedItem != null);
             };
+            saved.DoubleTapped += async (_, _) => await owner.GuardAsync(() => RunAsync(OpenSelectedAsync));
+            saved.KeyDown += async (_, args) =>
+            {
+                if (args.Key != VirtualKey.Enter || saved.SelectedItem == null) return;
+                args.Handled = true;
+                await owner.GuardAsync(() => RunAsync(OpenSelectedAsync));
+            };
+            var detail = RustyUi.Inset(Stack(new ScrollViewer { Content = receiptPath, MaxHeight = 86 }, actions,
+                Visible(Hint("Stop capture to review a saved clip."), s => s.Recording)));
+            savedResults.Children.Add(Card(Stack(clips, detail)));
+            var title = Stack(Heading("This session"), receiptInfo);
+            title.Spacing = 3;
+            var body = new ScrollViewer
+            {
+                Content = Stack(WithCommands(title, Command("Quick-save folder", ShowFolderAsync)),
+                    new Grid { Children = { noClips, savedResults } })
+            };
+            body.SizeChanged += (_, e) => saved.MaxHeight = Math.Clamp(e.NewSize.Height - 272, 160, 820);
+            return body;
         }
 
         private Receipt SelectedReceipt() => saved.SelectedItem as Receipt ?? throw new InvalidOperationException("Select a saved clip first.");
@@ -545,8 +649,10 @@ public sealed partial class MainWindow
             var selectedPath = (saved.SelectedItem as Receipt)?.Path;
             saved.ItemsSource = items;
             saved.SelectedItem = items.FirstOrDefault(row => row.Path == selectedPath) ?? items.FirstOrDefault();
-            receiptInfo.Text = items.Length > 0 ? $"{items.Length} recent saves  ·  Up to 64 kept in this list."
-                : "Nothing saved yet. Use Save clip during capture or export a range in Clip editor.";
+            savedResults.Visibility = ShowIf(items.Length > 0);
+            noClips.Visibility = ShowIf(items.Length == 0);
+            receiptInfo.Text = $"{items.Length} recent {(items.Length == 1 ? "save" : "saves")} · Up to 64 listed · No folder scan.";
+            if (saved.SelectedItem != null) saved.ScrollIntoView(saved.SelectedItem);
         }
 
         public async Task<bool> CanCloseAsync()
